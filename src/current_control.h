@@ -12,7 +12,7 @@ inline float limit(float value, float bound) {
 // Compare each sensor with its own commanded sinusoid over a full sweep.
 // A swapped, inverted or disconnected channel must not close the loop.
 struct PhaseCheck {
-    float dot[2]{}, energy[2]{}, basis[2]{};
+    float dot[2]{}, cross[2]{}, energy[2]{}, basis[2]{};
     unsigned count = 0;
 
     void add(float angle, float a, float b) {
@@ -20,20 +20,32 @@ struct PhaseCheck {
         const float measured[] = {a, b};
         for (int i = 0; i < 2; ++i) {
             dot[i] += measured[i] * expected[i];
+            cross[i] += measured[i] * expected[1-i];
             energy[i] += measured[i] * measured[i];
             basis[i] += expected[i] * expected[i];
         }
         ++count;
     }
 
+    float match(int input, int phase) const {
+        const float norm = sqrtf(energy[input] * basis[phase]);
+        return norm > 0 ? (input == phase ? dot[input] : cross[input]) / norm : 0;
+    }
+
+    const char *issue(int i) const {
+        if (count < 60 || basis[i] < count * 0.3f) return "incomplete sweep";
+        if (dot[i] < 0.10f * basis[i] && energy[i] < count * 0.005f) return "weak/no response";
+        if (match(i, i) < -0.80f) return "opposite polarity";
+        if (fabsf(match(i, 1-i)) > 0.80f && match(i, i) < 0.80f)
+            return "tracks other phase";
+        if (dot[i] < 0.10f * basis[i]) return "low in-phase current";
+        if (dot[i] > 0.50f * basis[i]) return "high in-phase current";
+        if (match(i, i) < 0.80f) return "poor waveform match";
+        return nullptr;
+    }
+
     bool valid() const {
-        if (count < 60) return false;
-        for (int i = 0; i < 2; ++i) {
-            if (basis[i] < count * 0.3f || dot[i] < 0.10f * basis[i] ||
-                dot[i] > 0.50f * basis[i] ||
-                dot[i] < 0.80f * sqrtf(energy[i] * basis[i])) return false;
-        }
-        return true;
+        return !issue(0) && !issue(1);
     }
 };
 

@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
+#include <cstring>
 
 int main() {
     foc::PhaseCheck good{}, swapped{}, inverted{}, missing{};
@@ -16,6 +17,12 @@ int main() {
         missing.add(theta, a, 0);
     }
     assert(good.valid() && !swapped.valid() && !inverted.valid() && !missing.valid());
+    assert(good.match(0, 0) > 0.98f && good.match(1, 1) > 0.98f);
+    assert(!std::strcmp(swapped.issue(0), "tracks other phase"));
+    assert(!std::strcmp(inverted.issue(0), "opposite polarity"));
+    assert(!std::strcmp(missing.issue(1), "weak/no response"));
+    assert(!missing.issue(0) && missing.match(1, 1) == 0);
+    assert(!foc::PhaseCheck{}.valid());
 
     // Synthetic rotating currents at positive and negative torque.
     for (int sign : {-1, 1}) {

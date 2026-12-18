@@ -205,6 +205,8 @@ struct Controller {
     uint32_t sampleUs, reportMs, errorMs;
     float rpm, reference;
     foc::PhaseCheck phaseCheck;
+    float appliedAngle;
+    bool samplingSweep;
     foc::CurrentLoop current;
     bool aligned;
 } motor;
@@ -266,6 +268,23 @@ void startSpin() {
     spinning = true;
 }
 
+foc::PhaseCheck lastSweep;
+void printSweep() {
+    if (!lastSweep.count) {
+        Serial.println("No completed phase sweep since boot.");
+        return;
+    }
+    Serial.printf("Phase sweep: %u samples | %s\n", lastSweep.count, lastSweep.valid() ? "PASS" : "FAIL");
+    for (int i = 0; i < 2; ++i) {
+        const auto reason = lastSweep.issue(i);
+        const float basis = lastSweep.basis[i];
+        Serial.printf("GPIO%d: rms %.3f A | in-phase %.3f A | match A %.2f B %.2f | %s\n",
+                      sensePins[i], sqrtf(lastSweep.energy[i] / lastSweep.count),
+                      basis > 0 ? lastSweep.dot[i] / basis : 0,
+                      lastSweep.match(i, 0), lastSweep.match(i, 1), reason ? reason : "OK");
+    }
+}
+
 // Sweep one electrical revolution and return. Verify travel in both
 // directions before trusting the encoder polarity and zero offset.
 void alignRotor(uint32_t elapsed) {
@@ -276,11 +295,21 @@ void alignRotor(uint32_t elapsed) {
         turns = fmaxf(0, 1 - (elapsed - returnMs) / float(sweepMs));
     else if (elapsed >= settleTimeMs)
         turns = fminf(1, (elapsed - settleTimeMs) / float(sweepMs));
-    if (elapsed >= settleTimeMs && elapsed < turnMs)
-        motor.phaseCheck.add(TWO_PI * turns, amps[0], amps[1]);
-    if (elapsed >= turnMs && !motor.phaseCheck.valid())
-        return stopSpin("Current phase check failed: check NC2 12/13, polarity and motor wiring");
-    if (!driveField(TWO_PI * turns, foc::alignmentVolts * fminf(1, elapsed / 150.0f)))
+    // ADC measurements precede this tick's PWM update, so use the previous field.
+    if (motor.samplingSweep) {
+        motor.phaseCheck.add(motor.appliedAngle, amps[0], amps[1]);
+        if (elapsed >= turnMs) {
+            lastSweep = motor.phaseCheck;
+            if (!lastSweep.valid()) {
+                stopSpin("Current phase check failed: drive off");
+                printSweep();
+                return;
+            }
+        }
+    }
+    motor.samplingSweep = elapsed >= settleTimeMs && elapsed < turnMs;
+    motor.appliedAngle = TWO_PI * turns;
+    if (!driveField(motor.appliedAngle, foc::alignmentVolts * fminf(1, elapsed / 150.0f)))
         stopSpin("PWM fault");
 }
 
@@ -318,6 +347,7 @@ void updateMotor() {
     if (fabsf(motor.rpm) > 250) return stopSpin("Overspeed");
     if (elapsed < alignMs) return alignRotor(elapsed);
     if (!motor.aligned) {
+        if (!motor.phaseCheck.valid()) return stopSpin("Incomplete current phase check");
         int travel = motor.peak - motor.origin;
         if (fabsf(abs(travel) - countsPerPole) > countsPerPole * 0.15f ||
             abs(motor.position - motor.origin) > countsPerPole * 0.08f ||
@@ -353,7 +383,7 @@ void updateMotor() {
 
 void printControls() {
     Serial.printf("Current FOC: actual/target | Iq cap %.2f A | vector cap %.2f V\n", foc::maxIq, phaseVoltage);
-    Serial.println("t: replay last current trip while idle");
+    Serial.println("p: last completed phase sweep | t: last current trip (idle only)");
     Serial.println("z: zero with MKS powered, shaft still | i: idle currents | run: sampled currents");
     Serial.println("1-9: 1, 5, 10, 20, 40, 60, 100, 150, 200 RPM | +/-: 1 RPM");
     Serial.println("f/r: forward/reverse | s or 0: stop | e: idle encoder | d: diagnostics | ?: help");
@@ -380,6 +410,8 @@ void loop() {
         startSpin();
     } else if (command == '?' && !spinning) {
         printControls();
+    } else if (command == 'p' && !spinning) {
+        printSweep();
     } else if (command == 't' && !spinning) {
         printTrip();
     } else if (command == 'd' && !spinning) {
