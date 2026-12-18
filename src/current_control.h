@@ -9,46 +9,62 @@ inline float limit(float value, float bound) {
     return fmaxf(-bound, fminf(bound, value));
 }
 
-// Compare each sensor with its own commanded sinusoid over a full sweep.
-// A swapped, inverted or disconnected channel must not close the loop.
+// Identify current channels relative to the commanded PWM order, not wire colors.
+enum class Mapping { unknown, AB, AC };
+
 struct PhaseCheck {
-    float dot[2]{}, cross[2]{}, energy[2]{}, basis[2]{};
+    float dot[2][3]{}, energy[2]{}, basis[3]{};
     unsigned count = 0;
 
-    void add(float angle, float a, float b) {
-        const float expected[] = {cosf(angle), cosf(angle - 2.0943951f)};
-        const float measured[] = {a, b};
-        for (int i = 0; i < 2; ++i) {
-            dot[i] += measured[i] * expected[i];
-            cross[i] += measured[i] * expected[1-i];
-            energy[i] += measured[i] * measured[i];
-            basis[i] += expected[i] * expected[i];
+    void add(float angle, float a, float second) {
+        const float expected[] = {cosf(angle), cosf(angle - 2.0943951f), cosf(angle - 4.1887902f)};
+        const float measured[] = {a, second};
+        for (int phase = 0; phase < 3; ++phase) {
+            basis[phase] += expected[phase] * expected[phase];
+            for (int i = 0; i < 2; ++i) dot[i][phase] += measured[i] * expected[phase];
         }
+        for (int i = 0; i < 2; ++i) energy[i] += measured[i] * measured[i];
         ++count;
     }
 
     float match(int input, int phase) const {
         const float norm = sqrtf(energy[input] * basis[phase]);
-        return norm > 0 ? (input == phase ? dot[input] : cross[input]) / norm : 0;
+        return norm > 0 ? dot[input][phase] / norm : 0;
     }
+
+    float amplitude(int input, int phase) const {
+        return basis[phase] > 0 ? dot[input][phase] / basis[phase] : 0;
+    }
+
+    bool fits(int input, int phase) const {
+        const float peak = amplitude(input, phase);
+        return count >= 60 && basis[phase] >= count * 0.3f &&
+               peak >= 0.10f && peak <= 0.50f && match(input, phase) >= 0.80f;
+    }
+
+    Mapping mapping() const {
+        if (!fits(0, 0)) return Mapping::unknown;
+        const bool b = fits(1, 1), c = fits(1, 2);
+        if (b == c) return Mapping::unknown;
+        return b ? Mapping::AB : Mapping::AC;
+    }
+
+    bool valid() const { return mapping() != Mapping::unknown; }
 
     const char *issue(int i) const {
-        if (count < 60 || basis[i] < count * 0.3f) return "incomplete sweep";
-        if (dot[i] < 0.10f * basis[i] && energy[i] < count * 0.005f) return "weak/no response";
+        if (count < 60) return "incomplete sweep";
+        if (fits(i, i) || (i == 1 && fits(1, 2))) return nullptr;
+        if (energy[i] < count * 0.005f) return "weak/no response";
         if (match(i, i) < -0.80f) return "opposite polarity";
-        if (fabsf(match(i, 1-i)) > 0.80f && match(i, i) < 0.80f)
-            return "tracks other phase";
-        if (dot[i] < 0.10f * basis[i]) return "low in-phase current";
-        if (dot[i] > 0.50f * basis[i]) return "high in-phase current";
-        if (match(i, i) < 0.80f) return "poor waveform match";
-        return nullptr;
-    }
-
-    bool valid() const {
-        return !issue(0) && !issue(1);
+        if (fabsf(match(i, 1-i)) > 0.80f) return "tracks other phase";
+        return "check amplitude or waveform";
     }
 };
 
+// Raw sample order is GPIO0, GPIO1, then the unmeasured phase.
+inline float phaseB(Mapping mapping, const float *samples) {
+    return mapping == Mapping::AC ? samples[2] : samples[1];
+}
 struct CurrentLoop {
     float speedI = 0, dI = 0, qI = 0;
     float id = 0, iq = 0, target = 0, vd = 0, vq = 0;

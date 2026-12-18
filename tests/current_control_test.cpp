@@ -23,6 +23,26 @@ int main() {
     assert(!std::strcmp(missing.issue(1), "weak/no response"));
     assert(!missing.issue(0) && missing.match(1, 1) == 0);
     assert(!foc::PhaseCheck{}.valid());
+    assert(good.mapping() == foc::Mapping::AB);
+
+    // Synthetic sweep matching the reported GPIO1 scores, not a raw ADC capture.
+    foc::PhaseCheck ac{}, duplicate{}, reversedC{};
+    for (int i = 0; i < 348; ++i) {
+        const float angle = 6.2831853f * i / 348;
+        const float a = 0.210f * cosf(angle) + 0.076f * sinf(9 * angle);
+        const float c = -0.098f * cosf(angle) - 0.199f * sinf(angle) + 0.052f * sinf(7 * angle);
+        ac.add(angle, a, c);
+        duplicate.add(angle, a, a);
+        reversedC.add(angle, a, -c);
+    }
+    assert(ac.mapping() == foc::Mapping::AC && !ac.issue(1));
+    assert(fabsf(ac.match(1, 0) + 0.43f) < 0.01f);
+    assert(fabsf(ac.match(1, 1) + 0.54f) < 0.01f);
+    assert(ac.match(1, 2) > 0.96f);
+    assert(!duplicate.valid() && !reversedC.valid());
+    const float samples[] = {0.2f, -0.15f, -0.05f};
+    assert(foc::phaseB(ac.mapping(), samples) == samples[2]);
+    assert(foc::phaseB(good.mapping(), samples) == samples[1]);
 
     // Synthetic rotating currents at positive and negative torque.
     for (int sign : {-1, 1}) {

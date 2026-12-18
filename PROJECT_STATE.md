@@ -74,3 +74,18 @@ Resolve encoder field warning before operator validation of voltage-mode FOC. Ea
 - Host tests/current_control_test.cpp passed synthetic phase checks, rotation, saturation, reversal and stationary RL simulation. Target esp32-c6-devkitc-1 built and flashed on COM4 (ESP32-C6 rev 0.2), four hashes verified.
 - Initial GPIO1 idle spans 86–93 mV failed. Zero calibration now checks each raw input within 1500–1800 mV and span of 128 four-sample means. Final 3/3 z passed, last 1647.6/1647.3 mV. Six idle samples: peak absolute estimated C 0.108 A. AS5600 still 0x33 weak field advisory.
 - No start sent. Operator to secure unloaded motor, clear shaft, select 4 then g. Observe phase check and actual/target RPM and Iq; s to stop, t for trip. Physical current tracking, timing, phase mapping and load capability remain unverified.
+
+## Phase fault investigation — 2026-12-17
+
+- Operator reports repeated current phase check failure. No confirmed wiring error. ADC readings now compared with previous applied field, not the upcoming command. Original cutoffs retained. v selects a diagnostic-only 1 s alignment/sweep; g starts; s/0 stops; p replays last completed sweep; n restores normal mode.
+- Host tests passed including swapped, inverted, missing and empty sweep diagnostics. Target build and COM4 upload verified (ESP32-C6, four hashes). Idle p/v/?/n verified, normal mode restored. No start sent.
+- Next: operator selects v, verifies mode then g with secured unloaded motor. Inspect both GPIO RMS, in-phase and match lines before changing wiring or tuning.
+
+## Alignment trip replay — 2026-12-17
+
+- Operator phase-only run tripped at 362 ms before sweep completion. GPIO1 dropped 1722 to 1386 mV in 1989 us. Only reconstructed C crossed 0.65 A (-0.740 A); A +0.232, B +0.509 A. Alignment RPM display uses unset direction sign, not evidence of standstill.
+- Host replay using actual sampleCurrent with inferred zeros 1638.8/1640.35 mV matched all 12 rounded rows; existing control tests passed. No flash or motion commanded. Cannot distinguish transient current from ADC/switching artifact yet. Next: capture closely spaced raw pairs around a trip without masking the cutoff. Operator initiates bench motion.
+
+## Retry prepared — 2026-12-17
+
+- COM4: six encoder readings at 16.9 deg, z passed (1646.3/1646.8 mV), v and ? confirmed phase-only mode. No flash or motion. Operator start pending; reset restores normal mode, verify mode before g.

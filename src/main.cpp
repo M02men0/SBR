@@ -89,7 +89,7 @@ float sampleCurrent() {
 }
 
 void printCurrent() {
-    Serial.printf("A %.3f B %.3f C(est) %.3f A\n", amps[0], amps[1], amps[2]);
+    Serial.printf("GPIO0 %.3f GPIO1 %.3f inferred %.3f A\n", amps[0], amps[1], amps[2]);
 }
 
 bool setupPwm() {
@@ -205,6 +205,7 @@ struct Controller {
     uint32_t sampleUs, reportMs, errorMs;
     float rpm, reference;
     foc::PhaseCheck phaseCheck;
+    foc::Mapping mapping;
     float appliedAngle;
     bool samplingSweep;
     foc::CurrentLoop current;
@@ -238,14 +239,14 @@ void printTrip() {
     Serial.printf("Trip at %lu ms | %s | ref %.1f actual %.1f RPM\n",
                   (unsigned long)lastTrip.elapsedMs, lastTrip.aligned ? "speed" : "alignment",
                   lastTrip.ref, lastTrip.actual);
-    Serial.println("us before | GPIO0/1 mV | A B C(est) amps | over limit");
+    Serial.println("us before | GPIO0/1 mV | GPIO0 GPIO1 inferred amps | over limit");
     const auto &end = lastTrip.rows[(lastTrip.next + 11) % 12];
     for (unsigned n = lastTrip.count; n; --n) {
         const auto &v = lastTrip.rows[(lastTrip.next + 12 - n) % 12];
         Serial.printf("%lu | %d %d | %.3f %.3f %.3f | %s%s%s\n",
                       (unsigned long)(end.us - v.us), v.aMv, v.bMv, v.a, v.b, v.c,
-                      fabsf(v.a) >= tripAmps ? "A " : "", fabsf(v.b) >= tripAmps ? "B " : "",
-                      fabsf(v.c) >= tripAmps ? "C(est)" : "");
+                      fabsf(v.a) >= tripAmps ? "GPIO0 " : "", fabsf(v.b) >= tripAmps ? "GPIO1 " : "",
+                      fabsf(v.c) >= tripAmps ? "inferred" : "");
     }
 }
 
@@ -269,19 +270,24 @@ void startSpin() {
 }
 
 foc::PhaseCheck lastSweep;
+bool sweepOnly = false;
 void printSweep() {
     if (!lastSweep.count) {
         Serial.println("No completed phase sweep since boot.");
         return;
     }
-    Serial.printf("Phase sweep: %u samples | %s\n", lastSweep.count, lastSweep.valid() ? "PASS" : "FAIL");
+    const auto map = lastSweep.mapping();
+    Serial.printf("Phase sweep: %u samples | %s\n", lastSweep.count,
+                  map == foc::Mapping::AC ? "PASS A/C (infer B)" :
+                  map == foc::Mapping::AB ? "PASS A/B (infer C)" : "FAIL");
     for (int i = 0; i < 2; ++i) {
         const auto reason = lastSweep.issue(i);
-        const float basis = lastSweep.basis[i];
-        Serial.printf("GPIO%d: rms %.3f A | in-phase %.3f A | match A %.2f B %.2f | %s\n",
+        const int phase = i == 1 && lastSweep.fits(1, 2) ? 2 : i;
+        Serial.printf("GPIO%d: rms %.3f A | %c peak %.3f A | match A %.2f B %.2f C %.2f | %s\n",
                       sensePins[i], sqrtf(lastSweep.energy[i] / lastSweep.count),
-                      basis > 0 ? lastSweep.dot[i] / basis : 0,
-                      lastSweep.match(i, 0), lastSweep.match(i, 1), reason ? reason : "OK");
+                      'A' + phase, lastSweep.amplitude(i, phase),
+                      lastSweep.match(i, 0), lastSweep.match(i, 1), lastSweep.match(i, 2),
+                      reason ? reason : "OK");
     }
 }
 
@@ -300,8 +306,8 @@ void alignRotor(uint32_t elapsed) {
         motor.phaseCheck.add(motor.appliedAngle, amps[0], amps[1]);
         if (elapsed >= turnMs) {
             lastSweep = motor.phaseCheck;
-            if (!lastSweep.valid()) {
-                stopSpin("Current phase check failed: drive off");
+            if (!lastSweep.valid() || sweepOnly) {
+                stopSpin(lastSweep.valid() ? "Phase test complete: drive off" : "Current phase check failed: drive off");
                 printSweep();
                 return;
             }
@@ -347,7 +353,8 @@ void updateMotor() {
     if (fabsf(motor.rpm) > 250) return stopSpin("Overspeed");
     if (elapsed < alignMs) return alignRotor(elapsed);
     if (!motor.aligned) {
-        if (!motor.phaseCheck.valid()) return stopSpin("Incomplete current phase check");
+        motor.mapping = motor.phaseCheck.mapping();
+        if (motor.mapping == foc::Mapping::unknown) return stopSpin("Incomplete current phase check");
         int travel = motor.peak - motor.origin;
         if (fabsf(abs(travel) - countsPerPole) > countsPerPole * 0.15f ||
             abs(motor.position - motor.origin) > countsPerPole * 0.08f ||
@@ -370,7 +377,7 @@ void updateMotor() {
 
     const float rotor = motor.sign * (motor.position - motor.origin) * (TWO_PI / countsPerPole);
     auto &loopPI = motor.current;
-    loopPI.update(error, rotor, amps[0], amps[1], dt, phaseVoltage);
+    loopPI.update(error, rotor, amps[0], foc::phaseB(motor.mapping, amps), dt, phaseVoltage);
     const float volts = hypotf(loopPI.vd, loopPI.vq);
     if (!driveField(rotor + atan2f(loopPI.vq, loopPI.vd), volts)) return stopSpin("PWM fault");
     if (elapsed - motor.reportMs >= 250 && Serial.availableForWrite() >= 144) {
@@ -382,12 +389,14 @@ void updateMotor() {
 }
 
 void printControls() {
+    Serial.println("v: select phase test only | n: select normal mode | g: start selected mode");
     Serial.printf("Current FOC: actual/target | Iq cap %.2f A | vector cap %.2f V\n", foc::maxIq, phaseVoltage);
     Serial.println("p: last completed phase sweep | t: last current trip (idle only)");
     Serial.println("z: zero with MKS powered, shaft still | i: idle currents | run: sampled currents");
     Serial.println("1-9: 1, 5, 10, 20, 40, 60, 100, 150, 200 RPM | +/-: 1 RPM");
     Serial.println("f/r: forward/reverse | s or 0: stop | e: idle encoder | d: diagnostics | ?: help");
-    Serial.printf("g: align then run %lu s incl. deceleration | target %d RPM\n",
+    if (sweepOnly) Serial.println("Selected: phase test only (1 s)");
+    else Serial.printf("g: align then run %lu s incl. deceleration | target %d RPM\n",
                   (unsigned long)(spinTimeMs / 1000), direction * targetRpm);
 }
 
@@ -408,6 +417,9 @@ void loop() {
         if (spinning) stopSpin("Drive off");
     } else if (command == 'g' && !spinning) {
         startSpin();
+    } else if ((command == 'v' || command == 'n') && !spinning) {
+        sweepOnly = command == 'v';
+        Serial.println(sweepOnly ? "Phase test only: g for 1 s sweep" : "Normal mode: g to align and run");
     } else if (command == '?' && !spinning) {
         printControls();
     } else if (command == 'p' && !spinning) {
