@@ -13,8 +13,8 @@ constexpr float busVolts = 12.0f;
 constexpr float phaseVolts = 1.0f;
 constexpr int polePairs = 7;  // FIT1034
 constexpr float speedRadSec = 2.0f;
-constexpr uint32_t durationMs = 1500;
-int active = -1;
+constexpr uint32_t durationMs = 15000;
+bool active = false;
 uint32_t started = 0;
 uint32_t lastMessage = 0;
 bool ready = false;
@@ -46,7 +46,7 @@ bool setupOutputs() {
 }
 
 bool writeDuty(int phase, uint32_t duty) {
-    auto channel = static_cast<ledc_channel_t>(3 * active + phase);
+    auto channel = static_cast<ledc_channel_t>(phase);
     return ledc_set_duty(mode, channel, duty) == ESP_OK &&
            ledc_update_duty(mode, channel) == ESP_OK;
 }
@@ -55,58 +55,125 @@ void stopMotor() {
     for (int i = 0; i < 3; ++i) {
         if (!writeDuty(i, 0)) ready = false;
     }
-    active = -1;
+    active = false;
     Serial0.println(ready ? "Stopped" : "PWM fault - disconnect motor power");
 }
 
-void checkEncoder() {
-    // J1 SDA_0 and SCL_0. Only run this check with the encoder powered.
-    if (!Wire.begin(19, 18, 100000)) {
-        Serial0.println("I2C setup failed");
-        return;
-    }
+// STATUS and RAW ANGLE are consecutive AS5600 registers.
+bool readAngle(float &angle) {
     Wire.beginTransmission(0x36);
-    Serial0.println(Wire.endTransmission() == 0 ?
-        "Encoder 0: ACK at 0x36" : "No ACK on SDA0/SCL0");
-    Wire.end();
+    Wire.write(0x0B);
+    if (Wire.endTransmission(false) != 0 || Wire.requestFrom(0x36, 3) != 3)
+        return false;
+    int status = Wire.read();
+    if (!(status & 0x20)) return false; // No magnet detected.
+    static bool warned = false;
+    if (!active) warned = false;
+    if ((status & 0x18) && !warned) {
+        Serial0.println((status & 0x10) ? "Warning: weak magnet" : "Warning: strong magnet");
+        warned = true;
+    }
+    int high = Wire.read();
+    angle = ((high << 8) | Wire.read()) * (TWO_PI / 4096.0f);
+    return true;
+}
+
+void drive(float field, float volts) {
+    for (int phase = 0; phase < 3; ++phase) {
+        float duty = 0.5f + volts / busVolts * sinf(field - phase * TWO_PI / 3);
+        if (!writeDuty(phase, lroundf(1024 * duty))) {
+            ready = false;
+            stopMotor();
+            return;
+        }
+    }
+}
+
+float difference(float angle, float previous) {
+    float delta = angle - previous;
+    if (delta > PI) delta -= TWO_PI;
+    if (delta < -PI) delta += TWO_PI;
+    return delta;
 }
 
 void setup() {
-    ready = setupOutputs();
     Serial0.begin(115200);
+    ready = setupOutputs() && Wire.begin(19, 18, 400000);
+    Wire.setTimeOut(5);
 }
 
 void loop() {
-    uint32_t now = millis();
+    static float origin, previous, velocity, integral;
+    static int direction;
+    static uint32_t lastUs;
+    delay(1);
     int command = Serial0.read();
-    if (active < 0) {
+    uint32_t now = millis();
+    if (!active) {
         if (now - lastMessage >= 2000) {
-            Serial0.println(ready ? "MKS OK | e: encoder | a: M0 | b: M1 | s: stop"
-                                 : "USB OK | PWM setup failed");
+            Serial0.println(ready ? "e: angle | a: align + run M0 | s: stop" : "PWM/I2C setup failed");
             lastMessage = now;
         }
-        if (command == 'e') checkEncoder();
-        if (ready && (command == 'a' || command == 'b')) {
-            active = command == 'a' ? 0 : 1;
-            started = now;
+        if (!ready || (command != 'a' && command != 'e')) return;
+    } else if (command == 's' || now - started >= durationMs) {
+        stopMotor();
+        return;
+    }
+
+    float angle;
+    if (!readAngle(angle)) {
+        if (active) stopMotor();
+        Serial0.println("AS5600 read failed or no magnet detected");
+        return;
+    }
+    if (!active) {
+        if (command == 'e') {
+            Serial0.printf("%.1f deg\n", angle * RAD_TO_DEG);
+            return;
         }
-    } else {
-        uint32_t elapsed = now - started;
-        if (command == 's' || elapsed >= durationMs) {
+        active = true;
+        started = now;
+        direction = 0;
+    }
+
+    // Settle, sweep one electrical turn to learn polarity, then settle again.
+    uint32_t elapsed = now - started;
+    if (elapsed < 400) {
+        origin = angle;
+        drive(0, phaseVolts * fminf(elapsed / 150.0f, 1));
+    } else if (elapsed < 1700) {
+        drive(TWO_PI * fminf((elapsed - 400) / 1000.0f, 1), phaseVolts);
+    } else if (!direction) {
+        float travel = difference(angle, origin);
+        if (fabsf(fabsf(travel) - TWO_PI / polePairs) > 0.2f) {
             stopMotor();
-        } else {
-            // Ramp in at a fixed angle, then rotate the field open loop.
-            float angle = polePairs * speedRadSec * (elapsed > 250 ? elapsed - 250 : 0) * 0.001f;
-            float amplitude = (phaseVolts / busVolts) * fminf(elapsed / 150.0f, 1.0f);
-            for (int phase = 0; phase < 3; ++phase) {
-                float duty = 0.5f + amplitude * sinf(angle - phase * TWO_PI / 3.0f);
-                if (!writeDuty(phase, lroundf(1024 * duty))) {
-                    ready = false;
-                    stopMotor();
-                    break;
-                }
-            }
+            Serial0.println("Alignment failed");
+            return;
+        }
+        direction = travel > 0 ? 1 : -1;
+        origin = previous = angle;
+        velocity = integral = 0;
+        lastUs = micros();
+    } else {
+        uint32_t sampleUs = micros();
+        float dt = (sampleUs - lastUs) * 1e-6f;
+        lastUs = sampleUs;
+        if (dt <= 0 || dt > 0.02f) {
+            stopMotor();
+            return;
+        }
+        float speed = direction * difference(angle, previous) / dt;
+        previous = angle;
+        velocity += dt / (0.03f + dt) * (speed - velocity);
+
+        // PI speed control: apply signed voltage a quarter turn ahead of the rotor.
+        float error = speedRadSec - velocity;
+        integral = constrain(integral + error * dt, -phaseVolts, phaseVolts);
+        float volts = constrain(0.2f * error + integral, -phaseVolts, phaseVolts);
+        drive(direction * polePairs * (angle - origin) + HALF_PI, volts);
+        if (now - lastMessage >= 250) {
+            Serial0.printf("%.2f rad/s\n", velocity);
+            lastMessage = now;
         }
     }
-    delay(1);
 }
