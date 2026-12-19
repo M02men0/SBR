@@ -107,3 +107,25 @@ Resolve encoder field warning before operator validation of voltage-mode FOC. Ea
 - Operator 100 RPM target, 63 RPM measured at 3915 ms: GPIO0 1650→1946 mV in 1989 us, GPIO1 stable, inferred 0.721 A tripped. Physical current vs switching/ADC transient unresolved.
 - Switched to timed ESP-IDF raw reads, conversion after capture. 20 kHz raw calls exceeded early window (0/768 inside); bench 6250 Hz (audible, potentially more ripple) timed starts on separate cycles, not simultaneous hardware triggering. 0.65 A trip unchanged.
 - Final ESP32-C6 build and flash verified on COM4. Idle j: 768/768 inside, max 55 us. z passed 1646.5/1647.9 mV. v selected; no start sent. Next operator phase-only test then low-speed validation. Timing under PWM load and trip cause unverified.
+
+## Whine and shaking — 2026-12-17
+
+- Operator reports high-pitched whine and shaking after 6.25 kHz change. Stop sent; no stored phase or trip report available. Physical cause of shaking unknown.
+- Restored 20 kHz, removed PWM waits, consecutive ADC reads before conversion (not synchronized), retained 0.65 A cutoff. Boot selects phase-only, no automatic motion.
+- Host tests passed. COM4 ESP32-C6 build/flash verified; idle menu reported 20000 Hz and phase-only, encoder 247.9 deg STATUS 0x33. No powered motion tested. Keep 12 V off pending clarification whether shaking occurred during alignment or sustained speed control and review feedback.
+
+## Running vibration diagnostic — 2026-12-17
+
+- Operator reports shaking while spinning, not just alignment. Cause unconfirmed. Added b mode: 2.3 s alignment then 2 s including ramps to/from 10 RPM, 0.12 A Iq request cap during speed stage, extra speed bounds. l replays RAM samples after stopping. Original limits and normal mode unchanged.
+- Host control tests including reduced Iq cap passed. COM4 ESP32-C6 flash hashes verified. Idle b/?/l/v checked, 20 kHz, returned to phase-only mode. No motion commanded.
+- Next: only operator starts secured unloaded test with b then g after z passes. Stop immediately on vibration. Retrieve l before reset; inspect speed and current traces before tuning.
+
+## Early alignment trip and drive-off baseline — 2026-12-17
+
+- Operator short test stopped 10 ms into alignment before speed logging. GPIO0 1641→912 mV, +1.456 A indicated, inferred -1.425 A. Alignment request below 0.04 V. Not proof of winding current; no sweep or speed data.
+- Host COM4 confirmed. ESP32-C6 build and flash verified, new idle u scan. Zero 1639.6/1638.7 mV. Four scans (16,384 pairs) zero trips, maximum indicated peak 0.299 A, max adjacent jumps 139/124 mV. No motion commanded. Switching-related interference possible but unconfirmed.
+- Next: power down, inspect common ground and GPIO0/1 jumpers, separate sense wires from phase leads. Compare u baseline before further powered tests. Keep 0.65 A cutoff.
+
+## Idle repeat — 2026-12-18
+
+- COM4 u only, no flash or motion. 16,384 pairs, zero trips; max indicated 0.320 A vs 0.299 A prior, GPIO0/1 jumps 152/116 mV. Wiring changes unconfirmed. No clear improvement. Next isolate wiring/ADC noise before motion.

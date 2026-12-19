@@ -70,7 +70,7 @@ struct CurrentLoop {
     float id = 0, iq = 0, target = 0, vd = 0, vq = 0;
 
     void update(float speedError, float sampleAngle, float a, float b,
-                float dt, float voltageLimit) {
+                float dt, float voltageLimit, float iqLimit = maxIq) {
         // Clarke and Park: rotor angle increases in the A -> B direction.
         const float beta = (a + 2 * b) * 0.57735027f;
         const float c = cosf(sampleAngle), s = sinf(sampleAngle);
@@ -81,9 +81,9 @@ struct CurrentLoop {
         // Velocity PI requests torque current. Freeze windup at either limit.
         const float demand = 0.006f * speedError + speedI;
         const bool voltageLimited = hypotf(vd, vq) >= voltageLimit * 0.999f;
-        if ((fabsf(demand) < maxIq && !voltageLimited) || speedError * speedI < 0)
-            speedI = limit(speedI + 0.045f * speedError * dt, maxIq);
-        target = limit(0.006f * speedError + speedI, maxIq);
+        if ((fabsf(demand) < iqLimit && !voltageLimited) || speedError * speedI < 0)
+            speedI = limit(speedI + 0.045f * speedError * dt, iqLimit);
+        target = limit(0.006f * speedError + speedI, iqLimit);
 
         // Inner PI loops: Id target zero, Iq target signed. Back-calculate
         // both integrators from the same vector saturation, not per-axis clips.

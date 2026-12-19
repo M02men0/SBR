@@ -6,6 +6,11 @@
 #include <cstring>
 
 int main() {
+    foc::CurrentLoop bench{};
+    for (int i = 0; i < 1000; ++i) {
+        bench.update(i < 500 ? 40 : -40, 0, 0, 0, 0.002f, 1, 0.12f);
+        assert(fabsf(bench.target) <= 0.12f && fabsf(bench.speedI) <= 0.12f);
+    }
     foc::PhaseCheck good{}, swapped{}, inverted{}, missing{};
     for (int i = 0; i < 350; ++i) {
         float theta = i * 6.2831853f / 350;
