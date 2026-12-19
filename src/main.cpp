@@ -1,6 +1,9 @@
 #include "Arduino.h"
 #include <Wire.h>
 #include <driver/ledc.h>
+#ifdef SMARTKNOB_TEST
+#include "smartknob.h"
+#endif
 
 #ifndef CONFIG_IDF_TARGET_ESP32
 #error "Select classic ESP32 (esp32dev) for the plug-in board."
@@ -102,19 +105,83 @@ void setup() {
     Wire.setTimeOut(5);
 }
 
+#ifdef SMARTKNOB_TEST
+bool webRun = false;
+uint32_t heartbeat;
+
+// Nonblocking !<key>:<integer> frames. Stop always preempts a partial frame.
+int knobCommand(uint32_t now) {
+    static int pos = -1, key, value;
+    for (int n = 0; n < 32 && Serial0.available(); ++n) {
+        int c = Serial0.read();
+        if (c == 's') { pos = -1; return c; }
+        if (c == '!') { pos = value = 0; continue; }
+        if (pos >= 0) {
+            if (c == '\n') {
+                bool ok = pos >= 3 && pos <= 6 && smartknob::tune(key, value);
+                pos = -1;
+                if (ok) Serial0.printf("SET %d %d\n", key, value);
+                else Serial0.println("Invalid setting");
+                break;
+            }
+            if (pos == 1 && c == ':') ++pos;
+            else if (pos != 1 && pos < 6 && c >= '0' && c <= '9') {
+                if (!pos) key = c - '0';
+                else value = value * 10 + c - '0';
+                ++pos;
+            } else pos = 7;
+            continue;
+        }
+        if (c == '?') {
+            using namespace smartknob;
+            Serial0.printf("KNOB1 %d %ld %ld %ld %ld %ld %ld %d\n", clicksPerTurn,
+                lroundf(peakVolts*1000), lroundf(damping*1000), lroundf(neutralHalfDegrees),
+                lroundf(springPeakVolts*1000), lroundf(springTravelDegrees),
+                lroundf(springDamping*1000), int(active));
+            break;
+        }
+        if (c == '~') { heartbeat = now; continue; }
+        if (!active) {
+            webRun = c == 'P' || c == 'D';
+            if (webRun) { heartbeat = now; return c == 'P' ? 'p' : 'a'; }
+        }
+        return c;
+    }
+    return -1;
+}
+#endif
+
 void loop() {
     static float origin, previous, velocity, integral;
     static int direction;
     static uint32_t lastUs;
+#ifdef SMARTKNOB_TEST
+    static bool springMode;
+    static float springOffset;
+#endif
     delay(1);
-    int command = Serial0.read();
     uint32_t now = millis();
+#ifdef SMARTKNOB_TEST
+    int command = knobCommand(now);
+    if (active && webRun && now - heartbeat > 900) command = 's';
+#else
+    int command = Serial0.read();
+#endif
     if (!active) {
         if (now - lastMessage >= 2000) {
+#ifdef SMARTKNOB_TEST
+            Serial0.println(ready ? "e: angle | a: detents | p: spring | hands off until Ready | s: stop" : "PWM/I2C setup failed");
+#else
             Serial0.println(ready ? "e: angle | a: align + run M0 | s: stop" : "PWM/I2C setup failed");
+#endif
             lastMessage = now;
         }
-        if (!ready || (command != 'a' && command != 'e')) return;
+        bool start = command == 'a';
+#ifdef SMARTKNOB_TEST
+        start = start || command == 'p';
+        springMode = command == 'p';
+#endif
+        if (!ready || (!start && command != 'e')) return;
     } else if (command == 's' || now - started >= durationMs) {
         stopMotor();
         return;
@@ -153,6 +220,13 @@ void loop() {
         direction = travel > 0 ? 1 : -1;
         origin = previous = angle;
         velocity = integral = 0;
+#ifdef SMARTKNOB_TEST
+        drive(0, 0);
+        if (!active) return;
+        springOffset = 0;
+        if (springMode) Serial0.println("Ready: spring centered here. s: stop");
+        else Serial0.printf("Ready: turn knob (%d clicks/turn). s: stop\n", smartknob::clicksPerTurn);
+#endif
         lastUs = micros();
     } else {
         uint32_t sampleUs = micros();
@@ -162,8 +236,23 @@ void loop() {
             stopMotor();
             return;
         }
-        float speed = direction * difference(angle, previous) / dt;
+        float step = direction * difference(angle, previous);
+        float speed = step / dt;
         previous = angle;
+#ifdef SMARTKNOB_TEST
+        velocity += dt / (0.005f + dt) * (speed - velocity);
+        float displacement = direction * difference(angle, origin);
+        // Accumulate across encoder wraps so the spring never flips at half a turn.
+        springOffset += step;
+        float volts = springMode ? smartknob::springVoltage(springOffset, velocity)
+                                 : smartknob::voltage(displacement, velocity);
+        drive(polePairs * displacement + HALF_PI, volts);
+        if (active && webRun && now - lastMessage >= 100 && Serial0.availableForWrite() >= 48) {
+            Serial0.printf("LIVE %.1f %.2f %lu\n", springOffset * RAD_TO_DEG, volts,
+                           (unsigned long)(durationMs - elapsed));
+            lastMessage = now;
+        }
+#else
         velocity += dt / (0.03f + dt) * (speed - velocity);
 
         // PI speed control: apply signed voltage a quarter turn ahead of the rotor.
@@ -175,5 +264,6 @@ void loop() {
             Serial0.printf("%.2f rad/s\n", velocity);
             lastMessage = now;
         }
+#endif
     }
 }
