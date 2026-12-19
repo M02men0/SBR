@@ -89,3 +89,21 @@ Resolve encoder field warning before operator validation of voltage-mode FOC. Ea
 ## Retry prepared — 2026-12-17
 
 - COM4: six encoder readings at 16.9 deg, z passed (1646.3/1646.8 mV), v and ? confirmed phase-only mode. No flash or motion. Operator start pending; reset restores normal mode, verify mode before g.
+
+## Phase identification — 2026-12-17
+
+- Operator sweep: 348 samples, GPIO0 match A 0.94, GPIO1 match A -0.43/B -0.54, suggesting C ~+0.97 for uniform sampling. This differs from expected PWM-relative B; schematic NC2 pin labels unchanged. Physical cause unconfirmed.
+- New phase check measures all three correlations. Requires A on GPIO0 and unique positive B or C on GPIO1 each run. If AC, infer B by negative sum. Trip checks still cover both measured and inferred currents.
+- Synthetic host regression matched reported scores and identified AC; AB, invalid mapping and loop tests passed. Target build and upload COM4 verified, z 1645.6/1646.1 mV, v selected. No motor start. Operator to confirm phase-only mode before g and inspect measured C match. Reset defaults to normal mode.
+
+## A/C confirmed by operator — 2026-12-17
+
+- Operator reported a 989 ms trip (inferred -0.661 A) then a full 350-sample PASS A/C. GPIO0 A match 0.97 peak 0.236 A, GPIO1 C match 0.98 peak 0.228 A. This is relative to commanded PWM, not a change to socket labels. Keep wiring. No normal speed run confirmed.
+- Host tests passed. Updated alignment 0.70 to 0.55 V, preserved 0.65 A trip, added partial pre-trip p report and corrected alignment RPM display. Built and flashed COM4 ESP32-C6 with four hashes verified; idle v/p/z returned empty history and zero OK 1645.9/1645.4 mV. No motion commanded by agent. Operator pass not verified on the new build.
+- Next: secured unloaded bench test. Normal mode rechecks mapping before speed control. Check low-speed RPM and Iq; stop if unstable. If tripped inspect t and p, not a higher limit.
+
+## Speed trip and ADC timing — 2026-12-17
+
+- Operator 100 RPM target, 63 RPM measured at 3915 ms: GPIO0 1650→1946 mV in 1989 us, GPIO1 stable, inferred 0.721 A tripped. Physical current vs switching/ADC transient unresolved.
+- Switched to timed ESP-IDF raw reads, conversion after capture. 20 kHz raw calls exceeded early window (0/768 inside); bench 6250 Hz (audible, potentially more ripple) timed starts on separate cycles, not simultaneous hardware triggering. 0.65 A trip unchanged.
+- Final ESP32-C6 build and flash verified on COM4. Idle j: 768/768 inside, max 55 us. z passed 1646.5/1647.9 mV. v selected; no start sent. Next operator phase-only test then low-speed validation. Timing under PWM load and trip cause unverified.

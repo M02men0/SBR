@@ -1,6 +1,9 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <driver/ledc.h>
+#include <soc/ledc_struct.h>
+#include <esp_adc/adc_oneshot.h>
+#include <esp_adc/adc_cali_scheme.h>
 #include "current_control.h"
 
 // MKS Dual FOC V3.3 Plus NC2, counted from the end nearest the side header.
@@ -25,7 +28,8 @@ int direction = 1;
 
 constexpr int polePairs = 7;
 constexpr float phaseSpacing = TWO_PI / 3.0f;
-constexpr uint32_t pwmFrequency = 20000;
+// Bench setting: 160 us period leaves room for a ~40 us ADC call.
+constexpr uint32_t pwmFrequency = 6250;
 constexpr uint32_t dutySteps = 1024;  // LEDC_TIMER_10_BIT
 constexpr uint32_t settleTimeMs = 300;
 constexpr uint32_t spinTimeMs = 30000;
@@ -46,10 +50,39 @@ float zeroMv[2], amps[3];
 int senseMv[2];
 bool calibrated = false, showCurrent = false;
 uint32_t lastCurrentPrint;
+adc_oneshot_unit_handle_t adc;
+adc_cali_handle_t calibration;
+adc_channel_t channels[2];
+bool adcReady = false;
+
+bool setupAdc() {
+    adc_oneshot_unit_init_cfg_t unit{};
+    unit.unit_id = ADC_UNIT_1;
+    if (adc_oneshot_new_unit(&unit, &adc) != ESP_OK) return false;
+    adc_oneshot_chan_cfg_t config{};
+    config.atten = ADC_ATTEN_DB_12;
+    config.bitwidth = ADC_BITWIDTH_DEFAULT;
+    for (int i = 0; i < 2; ++i) {
+        adc_unit_t id;
+        if (adc_oneshot_io_to_channel(sensePins[i], &id, &channels[i]) != ESP_OK ||
+            id != ADC_UNIT_1 || adc_oneshot_config_channel(adc, channels[i], &config) != ESP_OK)
+            return false;
+    }
+    adc_cali_curve_fitting_config_t curve{};
+    curve.unit_id = unit.unit_id;
+    curve.atten = config.atten;
+    curve.bitwidth = config.bitwidth;
+    return adc_cali_create_scheme_curve_fitting(&curve, &calibration) == ESP_OK;
+}
+
+bool convertMv(int i, int raw, int &mv) {
+    return adc_cali_chan_raw_to_voltage(calibration, channels[i], raw, &mv) == ESP_OK;
+}
 
 bool calibrateCurrent() {
     if (spinning) return false;
     calibrated = false;
+    if (!adcReady) return false;
     int sum[2] = {}, low[] = {5000, 5000}, high[] = {-5000, -5000};
     constexpr int samples = 128;
     bool valid = true;
@@ -58,7 +91,11 @@ bool calibrateCurrent() {
             // Reject bad raw inputs before averaging ADC noise at zero load.
             int total = 0;
             for (int j = 0; j < 4; ++j) {
-                int rawMv = analogReadMilliVolts(sensePins[i]);
+                int raw, rawMv;
+                if (adc_oneshot_read(adc, channels[i], &raw) != ESP_OK || !convertMv(i, raw, rawMv)) {
+                    Serial.println("ADC zero read failed");
+                    return false;
+                }
                 if (rawMv < 1500 || rawMv > 1800) valid = false;
                 total += rawMv;
             }
@@ -79,11 +116,61 @@ bool calibrateCurrent() {
     return valid;
 }
 
-float sampleCurrent() {
-    for (int i = 0; i < 2; ++i) {
-        senseMv[i] = analogReadMilliVolts(sensePins[i]);
-        amps[i] = (zeroMv[i] - senseMv[i]) / mvPerAmp;
+// At 1 V on 12 V, all falling edges are between ticks 426 and 598
+// of the 1024-tick cycle. Start both conversions in the same early
+// window on successive cycles. This is software timing, not an ADC trigger.
+struct AdcWindow {
+    uint32_t start, end, durationUs;
+    bool inside() const {
+        return start >= 48 && start <= 72 && end >= start && end < 426 &&
+               durationUs < 1000000 / pwmFrequency;
     }
+} adcWindow[2];
+
+uint32_t pwmTick() {
+    return LEDC.timer_group[0].timer[0].value.timer_cnt;
+}
+
+bool readTimedPair() {
+    if (!adcReady) return false;
+    int raw[2];
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t waiting = micros();
+        uint32_t tick;
+        do {
+            if (uint32_t(micros() - waiting) > 500) return false;
+            tick = pwmTick();
+        } while (tick < 48 || tick > 72);
+        const uint32_t startUs = micros();
+        if (adc_oneshot_read(adc, channels[i], &raw[i]) != ESP_OK) return false;
+        adcWindow[i] = {tick, pwmTick(), uint32_t(micros() - startUs)};
+    }
+    return convertMv(0, raw[0], senseMv[0]) && convertMv(1, raw[1], senseMv[1]);
+}
+
+void checkAdcTiming() {
+    unsigned inside = 0;
+    uint32_t worst = 0;
+    for (int n = 0; n < 128; ++n) {
+        if (!readTimedPair()) {
+            Serial.println("ADC read or PWM timing failed");
+            return;
+        }
+        for (const auto &w : adcWindow) {
+            inside += w.inside();
+            worst = max(worst, w.durationUs);
+        }
+    }
+    Serial.printf("Idle ADC: %u/256 calls inside window; max %lu us; last ticks %lu-%lu / %lu-%lu\n",
+                  inside, (unsigned long)worst, (unsigned long)adcWindow[0].start,
+                  (unsigned long)adcWindow[0].end, (unsigned long)adcWindow[1].start,
+                  (unsigned long)adcWindow[1].end);
+}
+
+float sampleCurrent() {
+    if (!readTimedPair()) return INFINITY;
+    for (int i = 0; i < 2; ++i)
+        amps[i] = (zeroMv[i] - senseMv[i]) / mvPerAmp;
     amps[2] = -amps[0] - amps[1];
     return fmaxf(fabsf(amps[2]), fmaxf(fabsf(amps[0]), fabsf(amps[1])));
 }
@@ -236,9 +323,12 @@ void printTrip() {
         Serial.println("No current trip since boot.");
         return;
     }
-    Serial.printf("Trip at %lu ms | %s | ref %.1f actual %.1f RPM\n",
-                  (unsigned long)lastTrip.elapsedMs, lastTrip.aligned ? "speed" : "alignment",
-                  lastTrip.ref, lastTrip.actual);
+    if (lastTrip.aligned)
+        Serial.printf("Trip at %lu ms | speed | ref %.1f actual %.1f RPM\n",
+                      (unsigned long)lastTrip.elapsedMs, lastTrip.ref, lastTrip.actual);
+    else
+        Serial.printf("Trip at %lu ms | alignment | encoder %.1f RPM (raw direction)\n",
+                      (unsigned long)lastTrip.elapsedMs, lastTrip.actual);
     Serial.println("us before | GPIO0/1 mV | GPIO0 GPIO1 inferred amps | over limit");
     const auto &end = lastTrip.rows[(lastTrip.next + 11) % 12];
     for (unsigned n = lastTrip.count; n; --n) {
@@ -270,14 +360,16 @@ void startSpin() {
 }
 
 foc::PhaseCheck lastSweep;
+bool sweepInterrupted = false;
 bool sweepOnly = false;
 void printSweep() {
     if (!lastSweep.count) {
-        Serial.println("No completed phase sweep since boot.");
+        Serial.println("No phase samples available.");
         return;
     }
     const auto map = lastSweep.mapping();
     Serial.printf("Phase sweep: %u samples | %s\n", lastSweep.count,
+                  sweepInterrupted ? "INCOMPLETE: pre-trip samples only" :
                   map == foc::Mapping::AC ? "PASS A/C (infer B)" :
                   map == foc::Mapping::AB ? "PASS A/B (infer C)" : "FAIL");
     for (int i = 0; i < 2; ++i) {
@@ -287,7 +379,7 @@ void printSweep() {
                       sensePins[i], sqrtf(lastSweep.energy[i] / lastSweep.count),
                       'A' + phase, lastSweep.amplitude(i, phase),
                       lastSweep.match(i, 0), lastSweep.match(i, 1), lastSweep.match(i, 2),
-                      reason ? reason : "OK");
+                      sweepInterrupted ? "diagnostic only" : (reason ? reason : "OK"));
     }
 }
 
@@ -306,6 +398,7 @@ void alignRotor(uint32_t elapsed) {
         motor.phaseCheck.add(motor.appliedAngle, amps[0], amps[1]);
         if (elapsed >= turnMs) {
             lastSweep = motor.phaseCheck;
+            sweepInterrupted = false;
             if (!lastSweep.valid() || sweepOnly) {
                 stopSpin(lastSweep.valid() ? "Phase test complete: drive off" : "Current phase check failed: drive off");
                 printSweep();
@@ -322,17 +415,27 @@ void alignRotor(uint32_t elapsed) {
 void updateMotor() {
     uint32_t elapsed = millis() - spinStarted;
     if (elapsed >= alignMs + spinTimeMs) return stopSpin("Timeout: drive off");
-    // Sequential ADC samples, not PWM-synchronous. Monitor during alignment too.
+    // Keep the raw trip active even if a conversion ran past the window.
     const float peak = sampleCurrent();
+    if (!isfinite(peak)) return stopSpin("ADC read or PWM timing failed");
     trace.record();
     if (peak >= tripAmps) {
         stopSpin("Current trip or sense fault");
+        Serial.printf("ADC ticks GPIO0 %lu-%lu, GPIO1 %lu-%lu | %s\n",
+                      (unsigned long)adcWindow[0].start, (unsigned long)adcWindow[0].end,
+                      (unsigned long)adcWindow[1].start, (unsigned long)adcWindow[1].end,
+                      adcWindow[0].inside() && adcWindow[1].inside() ? "inside window" : "timing uncertain");
         lastTrip = trace;
         lastTrip.elapsedMs = elapsed;
         lastTrip.aligned = motor.aligned;
         lastTrip.ref = motor.reference;
-        lastTrip.actual = motor.sign * motor.rpm;
+        lastTrip.actual = motor.aligned ? motor.sign * motor.rpm : motor.rpm;
+        if (elapsed < turnMs || motor.samplingSweep) {
+            lastSweep = motor.phaseCheck;
+            sweepInterrupted = true;
+        }
         printTrip();
+        if (sweepInterrupted) printSweep();
         return;
     }
     int raw;
@@ -389,9 +492,10 @@ void updateMotor() {
 }
 
 void printControls() {
+    Serial.println("j: idle ADC timing check");
     Serial.println("v: select phase test only | n: select normal mode | g: start selected mode");
     Serial.printf("Current FOC: actual/target | Iq cap %.2f A | vector cap %.2f V\n", foc::maxIq, phaseVoltage);
-    Serial.println("p: last completed phase sweep | t: last current trip (idle only)");
+    Serial.println("p: last phase report | t: last current trip (idle only)");
     Serial.println("z: zero with MKS powered, shaft still | i: idle currents | run: sampled currents");
     Serial.println("1-9: 1, 5, 10, 20, 40, 60, 100, 150, 200 RPM | +/-: 1 RPM");
     Serial.println("f/r: forward/reverse | s or 0: stop | e: idle encoder | d: diagnostics | ?: help");
@@ -403,7 +507,8 @@ void printControls() {
 void setup() {
     Serial.begin(115200);
     pwmReady = setupPwm();
-    analogSetAttenuation(ADC_11db);
+    adcReady = setupAdc();
+    if (!adcReady) Serial.println("ADC setup failed");
     calibrateCurrent();
     encoderBusReady = Wire.begin(encoderSda, encoderScl, 100000);
     Wire.setTimeOut(5);
@@ -422,6 +527,8 @@ void loop() {
         Serial.println(sweepOnly ? "Phase test only: g for 1 s sweep" : "Normal mode: g to align and run");
     } else if (command == '?' && !spinning) {
         printControls();
+    } else if (command == 'j' && !spinning) {
+        checkAdcTiming();
     } else if (command == 'p' && !spinning) {
         printSweep();
     } else if (command == 't' && !spinning) {
@@ -450,8 +557,8 @@ void loop() {
     else {
         if (showCurrent && calibrated && millis() - lastCurrentPrint >= 250) {
             lastCurrentPrint = millis();
-            sampleCurrent();
-            printCurrent();
+            if (isfinite(sampleCurrent())) printCurrent();
+            else Serial.println("ADC timing fault");
         }
         if (showEncoder && millis() - lastEncoderPrint >= 200) {
             lastEncoderPrint = millis();

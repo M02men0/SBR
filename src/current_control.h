@@ -3,7 +3,7 @@
 
 namespace foc {
 constexpr float maxIq = 0.30f;  // Peak q-axis amps, not supply current
-constexpr float alignmentVolts = 0.70f;
+constexpr float alignmentVolts = 0.55f;
 
 inline float limit(float value, float bound) {
     return fmaxf(-bound, fminf(bound, value));
