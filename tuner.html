@@ -1,0 +1,193 @@
+﻿<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SmartKnob · M0</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef1ef;color:#182f30;font:16px system-ui}
+main{max-width:960px;margin:5vh auto;padding:18px}
+header,nav,label,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1{font-size:32px;letter-spacing:-1.4px;margin:4px 0}small,output,b{font:600 14px monospace}small{letter-spacing:1.5px;color:#46716d}
+button{font:600 15px system-ui;cursor:pointer;border:none;border-radius:10px;padding:13px 18px;background:#125e55;color:white}
+button:disabled{opacity:.45;cursor:default}#stop{background:#b93226;flex:1}
+article{display:grid;grid-template-columns: .85fr 1.15fr;gap:16px;margin:24px 0 16px}
+section,footer{background:white;border-radius:20px;padding:26px}
+section:first-child{background:#112f32;color:white;text-align:center}
+#dial{width:190px;aspect-ratio:1;margin:24px auto;border-radius:50%;background:repeating-conic-gradient(#81dcca 0 1deg,transparent 1deg 10deg);display:grid;place-items:center;position:relative}
+#dial:before{content:"";position:absolute;inset:10px;background:#193d40;border-radius:50%}
+#needle{position:absolute;inset:0;transform:rotate(0deg)}
+#needle:before{content:"";display:block;margin:auto;width:5px;height:28px;background:#c7fa72;border-radius:5px}
+#angle{position:relative;font:600 30px monospace}#state{color:#c7fa72}nav{background:#eef1ef;padding:4px;border-radius:12px;gap:4px}
+nav button{flex:1;background:transparent;color:#294a49}nav button[aria-pressed=true]{background:white;box-shadow:0 1px 4px #0002}
+label{margin-top:20px;font-weight:550;font-size:15px}output{color:#126758}input{width:100%;accent-color:#137668;margin:0}
+p{line-height:1.55;font-size:14px;color:#466160}#log{overflow-wrap:anywhere}#start{flex:2}footer{padding:16px}
+@media(max-width:660px){article{grid-template-columns:1fr}main{margin:0 auto}#dial{width:145px;margin:12px auto}}
+</style>
+<main>
+<header><div><small>M0 / USB SERIAL</small><h1>SmartKnob tuner</h1></div><div>
+<button id="usb">USB only</button> <button id="connect">Connect &amp; align</button></div></header>
+<p>Connect &amp; align moves the shaft once. Secure the motor, power the driver and keep hands clear. For encoder checks with 12 V off, use USB only.</p>
+<article>
+<section><b id="state">Disconnected</b><div id="dial"><div id="needle"></div><span id="angle">—°</span></div>
+<b id="metrics">Drive — V</b></section>
+<section>
+<nav><button id="spring" aria-pressed="true">Spring</button><button id="clicks" aria-pressed="false">Clicks</button></nav>
+<div id="controls"></div>
+<p id="hint"></p>
+</section>
+</article>
+<footer><button id="check" disabled>Read angle</button><button id="start" disabled>Start spring</button><button id="stop" disabled>■ Stop</button></footer>
+<p id="log" role="status">Close the serial monitor, then select the ESP32 USB port. Use desktop Chrome or Edge.</p>
+<p>Start centers the knob here. Drive stays on until Stop, connection loss or a fault. Keep this tab active and monitor motor temperature. Stop before switching modes. Changes reset on reboot.</p>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const fields = [
+ ['Clicks per turn',2,48,1,16,''],['Click strength',0,1000,10,990,' V'],
+ ['Click damping',0,100,1,10,' V·s/rad'],['Neutral range (±)',0,90,1,0,'°'],
+ ['Spring strength',0,1000,10,900,' V'],['Travel to full strength',10,180,1,60,'°'],
+ ['Spring damping',10,150,1,60,' V·s/rad']
+];
+let port,reader,writer,verified=false,running=false,spring=true,closing=false;
+let aligned=false,autoAlign=false;
+function align(){
+ autoAlign=false;aligned=false;running=true;buttons();
+ $('state').textContent='Aligning';note('Hands off until alignment finishes.');send('C');
+}
+let lastQuery=0,lastReply=0;
+const pending=new Map(), awaiting=new Map();
+const note=t=>$('log').textContent=t;
+function buttons(){
+ $('connect').textContent=port?'Disconnect':'Connect & align';
+ $('usb').hidden=!!port;
+ $('start').textContent=!aligned?'Align motor':spring?'Start spring':'Start clicks';
+ $('stop').disabled=!writer;
+ $('check').disabled=$('start').disabled=!verified||running;
+ $('spring').disabled=$('clicks').disabled=running;
+}
+function render(){
+ buttons();
+ $('spring').setAttribute('aria-pressed',spring);
+ $('clicks').setAttribute('aria-pressed',!spring);
+ $('hint').textContent=spring?'Shorter travel makes the spring stiffer. Lower damping lets it return faster.':'More clicks put the detents closer together. Strength controls how firmly they hold.';
+ $('controls').replaceChildren();
+ for(const i of spring?[4,5,3,6]:[0,1,2]){
+  const [name,min,max,step,value,unit]=fields[i];
+  const label=document.createElement('label'), out=document.createElement('output'), input=document.createElement('input');
+  Object.assign(input,{type:'range',min,max,step,value,disabled:!verified});
+  input.setAttribute('aria-label',name);
+  const show=()=>out.textContent=(unit.startsWith(' V')?(input.value/1000).toFixed(3):input.value)+unit;
+  input.oninput=()=>{show();fields[i][4]=+input.value;pending.set(i,+input.value);note('Applying…')};
+  show();label.append(name,out,input);$('controls').append(label);
+ }
+}
+function send(data){
+ if(!writer)return;
+ return writer.write(new TextEncoder().encode(data)).catch(()=>{if(!closing)closePort('USB write failed')});
+}
+function idle(){
+ running=false;buttons();$('state').textContent='Idle';
+ $('metrics').textContent='Drive off';
+}
+function angle(n){
+ $('angle').textContent=n+'°';$('needle').style.transform='rotate('+n+'deg)';
+}
+function line(t){
+ const [tag,...v]=t.split(' ');
+ if(tag==='KNOB2' && v.length===8 && v.every(x=>/^\d+$/.test(x))){
+  lastReply=Date.now();
+  if(!verified){
+   fields.forEach((f,i)=>f[4]=+v[i]);verified=true;
+   running=v[7]==='1';render();
+   if(running){autoAlign=false;$('state').textContent='Already active';send('s')}
+   else if(autoAlign){align();return}
+   else idle();
+   note('SmartKnob connected · Settings read from ESP32');
+  } else if(running && v[7]==='0') idle();
+  return;
+ }
+ if(!verified)return;
+ if(tag==='ALIGNED'){aligned=true;idle();note('Aligned · Start either mode without another sweep.');return}
+ if(/failed|fault|Alignment required/i.test(t)){aligned=false;idle();note(t);return}
+ if(tag==='LIVE'){
+  lastReply=Date.now();angle(v[0]);$('metrics').textContent=v[1]+' V commanded';
+  $('state').textContent='Ready · '+(spring?'Spring':'Clicks');return;
+ }
+ if(tag==='SET'){
+  if(awaiting.get(+v[0])===+v[1])awaiting.delete(+v[0]);
+  if(!pending.size&&!awaiting.size)note('Settings confirmed by ESP32');
+  return;
+ }
+ if(v[0]==='deg')angle(tag);
+ if(tag==='Stopped'||/failed|fault/i.test(t))idle();
+ if(!t.startsWith('e:')&&t)note(t);
+}
+async function listen(r){
+ let buf='';const decoder=new TextDecoder();
+ try{
+  while(true){
+   const {done,value}=await r.read();if(done)break;
+   buf+=decoder.decode(value,{stream:true});
+   const parts=buf.split('\n');buf=parts.pop().slice(-256);
+   parts.forEach(t=>line(t.trim()));
+  }
+ }catch{}
+ if(!closing)closePort('USB disconnected');
+}
+async function closePort(reason){
+ if(closing)return;
+ closing=true;$('connect').disabled=true;
+ if(writer&&verified)await send('s');
+ verified=running=aligned=autoAlign=false;pending.clear();awaiting.clear();
+ try{await reader?.cancel()}catch{}
+ reader?.releaseLock();writer?.releaseLock();reader=writer=null;
+ try{await port?.close()}catch{}
+ port=null;closing=false;$('connect').disabled=$('usb').disabled=false;
+ idle();$('state').textContent='Disconnected';$('angle').textContent='—°';$('needle').style.transform='';
+ render();note(reason);
+}
+$('usb').onclick=()=>connect(false);
+$('connect').onclick=()=>connect(true);
+async function connect(withAlignment){
+ if(port)return closePort('Disconnected');
+ if(!navigator.serial)return note('Web Serial unavailable. Open this file in desktop Chrome or Edge.');
+ autoAlign=withAlignment;
+ $('connect').disabled=$('usb').disabled=true;
+ try{
+  port=await navigator.serial.requestPort();
+  await port.open({baudRate:115200});
+  writer=port.writable.getWriter();reader=port.readable.getReader();
+  lastReply=Date.now();lastQuery=0;listen(reader);buttons();
+  $('state').textContent='Checking firmware…';note('Waiting for SmartKnob firmware…');
+  $('connect').disabled=false;
+ }catch(e){await closePort(e.message)}
+};
+setInterval(()=>{
+ if(!writer||closing)return;
+ const now=Date.now();
+ if(now-lastReply>5000)return closePort('No response. Check the USB port and upload the smartknob build.');
+ if(now-lastQuery>=250){
+  lastQuery=now;
+  if(verified&&running&&!closing)send('~');
+  if(!verified||now-lastReply>1000)send('?');
+ }
+ if(verified&&pending.size){
+  const [i,x]=pending.entries().next().value;pending.delete(i);awaiting.set(i,x);
+  send('!'+i+':'+x+'\n');
+ }
+},50);
+$('spring').onclick=()=>{spring=true;render()};
+$('clicks').onclick=()=>{spring=false;render()};
+$('check').onclick=()=>send('e');
+$('start').onclick=()=>{
+ if(!verified||running)return;
+ if(pending.size||awaiting.size)return note('Wait for settings confirmation before starting.');
+ if(!aligned)return align();
+ running=true;buttons();$('state').textContent='Starting';note('Using saved alignment');send(spring?'P':'D');
+};
+$('stop').onclick=()=>{autoAlign=false;send('s');note('Stop requested')};
+addEventListener('pagehide',()=>{if(verified)send('s')});
+render();
+</script>
+</html>

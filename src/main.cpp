@@ -134,7 +134,7 @@ int knobCommand(uint32_t now) {
         }
         if (c == '?') {
             using namespace smartknob;
-            Serial0.printf("KNOB1 %d %ld %ld %ld %ld %ld %ld %d\n", clicksPerTurn,
+            Serial0.printf("KNOB2 %d %ld %ld %ld %ld %ld %ld %d\n", clicksPerTurn,
                 lroundf(peakVolts*1000), lroundf(damping*1000), lroundf(neutralHalfDegrees),
                 lroundf(springPeakVolts*1000), lroundf(springTravelDegrees),
                 lroundf(springDamping*1000), int(active));
@@ -142,8 +142,8 @@ int knobCommand(uint32_t now) {
         }
         if (c == '~') { heartbeat = now; continue; }
         if (!active) {
-            webRun = c == 'P' || c == 'D';
-            if (webRun) { heartbeat = now; return c == 'P' ? 'p' : 'a'; }
+            webRun = c == 'P' || c == 'D' || c == 'C';
+            if (webRun) heartbeat = now;
         }
         return c;
     }
@@ -157,6 +157,7 @@ void loop() {
     static uint32_t lastUs;
 #ifdef SMARTKNOB_TEST
     static bool springMode;
+    static bool alignOnly;
     static float springOffset;
 #endif
     delay(1);
@@ -164,8 +165,10 @@ void loop() {
 #ifdef SMARTKNOB_TEST
     int command = knobCommand(now);
     if (active && webRun && now - heartbeat > 900) command = 's';
+    bool timedOut = !webRun && now - started >= durationMs;
 #else
     int command = Serial0.read();
+    bool timedOut = now - started >= durationMs;
 #endif
     if (!active) {
         if (now - lastMessage >= 2000) {
@@ -178,17 +181,25 @@ void loop() {
         }
         bool start = command == 'a';
 #ifdef SMARTKNOB_TEST
-        start = start || command == 'p';
-        springMode = command == 'p';
+        if ((command == 'P' || command == 'D') && !direction) {
+            Serial0.println("Alignment required");
+            return;
+        }
+        alignOnly = command == 'C';
+        if (alignOnly) direction = 0;
+        start = start || command == 'p' || command == 'P' || command == 'D' || alignOnly;
+        springMode = command == 'p' || command == 'P';
+        if (!ready && start) Serial0.println("PWM/I2C setup failed");
 #endif
         if (!ready || (!start && command != 'e')) return;
-    } else if (command == 's' || now - started >= durationMs) {
+    } else if (command == 's' || timedOut) {
         stopMotor();
         return;
     }
 
     float angle;
     if (!readAngle(angle)) {
+        direction = 0;
         if (active) stopMotor();
         Serial0.println("AS5600 read failed or no magnet detected");
         return;
@@ -200,15 +211,26 @@ void loop() {
         }
         active = true;
         started = now;
+#ifdef SMARTKNOB_TEST
+        if (direction) {
+            // Keep the electrical zero; only the haptic center moves on restart.
+            previous = angle;
+            velocity = springOffset = 0;
+            lastUs = micros();
+            Serial0.println("Ready");
+            return;
+        }
+#else
         direction = 0;
+#endif
     }
 
     // Settle, sweep one electrical turn to learn polarity, then settle again.
     uint32_t elapsed = now - started;
-    if (elapsed < 400) {
+    if (!direction && elapsed < 400) {
         origin = angle;
         drive(0, phaseVolts * fminf(elapsed / 150.0f, 1));
-    } else if (elapsed < 1700) {
+    } else if (!direction && elapsed < 1700) {
         drive(TWO_PI * fminf((elapsed - 400) / 1000.0f, 1), phaseVolts);
     } else if (!direction) {
         float travel = difference(angle, origin);
@@ -221,6 +243,11 @@ void loop() {
         origin = previous = angle;
         velocity = integral = 0;
 #ifdef SMARTKNOB_TEST
+        if (alignOnly) {
+            stopMotor();
+            if (ready) Serial0.println("ALIGNED");
+            return;
+        }
         drive(0, 0);
         if (!active) return;
         springOffset = 0;
@@ -245,11 +272,10 @@ void loop() {
         // Accumulate across encoder wraps so the spring never flips at half a turn.
         springOffset += step;
         float volts = springMode ? smartknob::springVoltage(springOffset, velocity)
-                                 : smartknob::voltage(displacement, velocity);
+                                 : smartknob::voltage(springOffset, velocity);
         drive(polePairs * displacement + HALF_PI, volts);
         if (active && webRun && now - lastMessage >= 100 && Serial0.availableForWrite() >= 48) {
-            Serial0.printf("LIVE %.1f %.2f %lu\n", springOffset * RAD_TO_DEG, volts,
-                           (unsigned long)(durationMs - elapsed));
+            Serial0.printf("LIVE %.1f %.2f\n", springOffset * RAD_TO_DEG, volts);
             lastMessage = now;
         }
 #else
